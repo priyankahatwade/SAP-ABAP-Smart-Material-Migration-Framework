@@ -1,0 +1,948 @@
+
+*&---------------------------------------------------------------------*
+*& Report ZPRGMM_MATERIAL_MIGRATION
+*& Smart Material Migration & Quality Control Framework
+*& SAP S/4HANA - BAPI Based Migration
+*&---------------------------------------------------------------------*
+
+REPORT zprgmm_material_migration.
+
+TYPE-POOLS: slis.
+
+*---------------------------------------------------------------------*
+* 1. TYPES
+*---------------------------------------------------------------------*
+
+TYPES: BEGIN OF ty_material,
+         matnr    TYPE matnr,
+         mbrsh    TYPE mbrsh,
+         mtart    TYPE mtart,
+         maktx    TYPE maktx,
+         meins    TYPE meins,
+         matkl    TYPE matkl,
+         zzsystem TYPE zzdesystem,
+         zzmtype  TYPE zzdemtype,
+       END OF ty_material.
+
+TYPES: tt_material TYPE STANDARD TABLE OF ty_material
+                   WITH DEFAULT KEY.
+
+TYPES: tt_csv TYPE STANDARD TABLE OF string
+              WITH DEFAULT KEY.
+
+*---------------------------------------------------------------------*
+* 2. INTERNAL TABLES
+*---------------------------------------------------------------------*
+
+DATA: gt_csv        TYPE tt_csv,
+      gt_material   TYPE tt_material,
+      gt_staging    TYPE STANDARD TABLE OF zmm_mig_stg,
+      gt_log        TYPE STANDARD TABLE OF zmm_mig_log,
+      gt_result     TYPE STANDARD TABLE OF zmm_s_mig_result,
+      gt_return     TYPE STANDARD TABLE OF bapiret2,
+      gt_desc       TYPE STANDARD TABLE OF bapi_makt,
+      gt_extension  TYPE STANDARD TABLE OF bapiparex,
+      gt_extensionx TYPE STANDARD TABLE OF bapiparexx.
+
+*---------------------------------------------------------------------*
+* 3. WORK AREAS
+*---------------------------------------------------------------------*
+
+DATA: gs_material   TYPE ty_material,
+      gs_staging    TYPE zmm_mig_stg,
+      gs_header     TYPE zmm_mig_header,
+      gs_log        TYPE zmm_mig_log,
+      gs_result     TYPE zmm_s_mig_result,
+      gs_return     TYPE bapiret2,
+      gs_desc       TYPE bapi_makt,
+      gs_extension  TYPE bapiparex,
+      gs_extensionx TYPE bapiparexx.
+
+*---------------------------------------------------------------------*
+* 4. BAPI STRUCTURES
+*---------------------------------------------------------------------*
+
+DATA: gs_head_data    TYPE bapimathead,
+      gs_client_data  TYPE bapi_mara,
+      gs_client_datax TYPE bapi_marax,
+      gs_te_mara      TYPE bapi_te_mara,
+      gs_te_marax     TYPE bapi_te_marax.
+
+*---------------------------------------------------------------------*
+* 5. CONTROL VARIABLES
+*---------------------------------------------------------------------*
+
+DATA: gv_batch_id TYPE char32,
+      gv_total    TYPE i,
+      gv_success  TYPE i,
+      gv_error    TYPE i,
+      gv_attempts TYPE i,
+      gv_log_seq  TYPE numc4,
+      gv_message  TYPE char255,
+      gv_status   TYPE char1,
+      gv_test_run TYPE abap_bool,
+      gv_failed   TYPE abap_bool.
+
+*---------------------------------------------------------------------*
+* 6. ALV
+*---------------------------------------------------------------------*
+
+DATA: gt_fieldcat TYPE slis_t_fieldcat_alv,
+      gs_fieldcat TYPE slis_fieldcat_alv,
+      gs_layout   TYPE slis_layout_alv.
+
+*---------------------------------------------------------------------*
+* 7. SELECTION SCREEN
+*---------------------------------------------------------------------*
+
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE TEXT-001.
+
+  PARAMETERS: p_file TYPE rlgrap-filename.
+
+  SELECTION-SCREEN SKIP 1.
+
+  PARAMETERS: p_test AS CHECKBOX DEFAULT 'X'.
+
+  SELECTION-SCREEN SKIP 1.
+
+  PARAMETERS: p_up RADIOBUTTON GROUP r1 DEFAULT 'X',
+              p_pr RADIOBUTTON GROUP r1,
+              p_al RADIOBUTTON GROUP r1.
+
+SELECTION-SCREEN END OF BLOCK b1.
+
+SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE TEXT-002.
+
+  PARAMETERS: p_batch TYPE char32.
+
+SELECTION-SCREEN END OF BLOCK b2.
+
+*---------------------------------------------------------------------*
+* 8. FILE F4 HELP
+*---------------------------------------------------------------------*
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_file.
+
+  CALL FUNCTION 'F4_FILENAME'
+    IMPORTING
+      file_name = p_file.
+
+*---------------------------------------------------------------------*
+* 9. SELECTION VALIDATION
+*---------------------------------------------------------------------*
+
+AT SELECTION-SCREEN.
+
+  IF p_up = 'X' AND p_file IS INITIAL.
+    MESSAGE 'Please select a CSV file first' TYPE 'E'.
+  ENDIF.
+
+  IF ( p_pr = 'X' OR p_al = 'X' )
+     AND p_batch IS INITIAL.
+    MESSAGE 'Please enter a Batch ID' TYPE 'E'.
+  ENDIF.
+
+*---------------------------------------------------------------------*
+* 10. MAIN CONTROL
+*---------------------------------------------------------------------*
+
+START-OF-SELECTION.
+
+  CASE 'X'.
+
+    WHEN p_up.
+      PERFORM upload_material_file.
+
+    WHEN p_pr.
+      PERFORM process_material_batch.
+
+    WHEN p_al.
+      PERFORM display_material_report.
+
+  ENDCASE.
+
+*---------------------------------------------------------------------*
+* 11. CSV UPLOAD
+*---------------------------------------------------------------------*
+
+FORM upload_material_file.
+
+  DATA: lv_line           TYPE string,
+        lv_filename       TYPE string,
+        lv_count          TYPE i,
+        lv_separator      TYPE c LENGTH 1,
+        ls_material       TYPE ty_material,
+        ls_staging        TYPE zmm_mig_stg,
+        ls_header         TYPE zmm_mig_header,
+        lv_header_checked TYPE abap_bool,
+        lv_check          TYPE string.
+  CLEAR: gt_csv, gt_material, gt_staging,
+         gv_batch_id, gv_total.
+
+  lv_filename = p_file.
+
+*---------------------------------------------------------------------*
+* Upload file
+*---------------------------------------------------------------------*
+
+  CALL FUNCTION 'GUI_UPLOAD'
+    EXPORTING
+      filename = lv_filename
+      filetype = 'ASC'
+    TABLES
+      data_tab = gt_csv
+    EXCEPTIONS
+      OTHERS   = 9.
+
+  IF sy-subrc <> 0.
+    MESSAGE 'CSV file upload failed' TYPE 'E'.
+  ENDIF.
+
+  IF gt_csv IS INITIAL.
+    MESSAGE 'CSV file is empty' TYPE 'E'.
+  ENDIF.
+
+*---------------------------------------------------------------------*
+* Generate unique Batch ID
+*---------------------------------------------------------------------*
+
+  TRY.
+
+      gv_batch_id =
+        cl_system_uuid=>create_uuid_c32_static( ).
+
+    CATCH cx_uuid_error.
+      MESSAGE 'Batch ID generation failed' TYPE 'E'.
+
+  ENDTRY.
+*---------------------------------------------------------------------*
+* Automatically detect delimiter
+*---------------------------------------------------------------------*
+
+  CLEAR: lv_separator, lv_header_checked.
+
+  LOOP AT gt_csv INTO lv_line.
+
+    IF lv_line IS INITIAL.
+      CONTINUE.
+    ENDIF.
+
+    IF lv_line CS ','.
+
+      lv_separator = ','.
+
+    ELSEIF lv_line CS cl_abap_char_utilities=>horizontal_tab.
+
+      lv_separator = cl_abap_char_utilities=>horizontal_tab.
+
+    ELSE.
+
+      MESSAGE 'Invalid file delimiter' TYPE 'E'.
+
+    ENDIF.
+
+    EXIT.
+
+  ENDLOOP.
+
+  IF lv_separator IS INITIAL.
+    MESSAGE 'Unable to detect file delimiter' TYPE 'E'.
+  ENDIF.
+
+*---------------------------------------------------------------------*
+* Read CSV records and detect header
+*---------------------------------------------------------------------*
+
+  LOOP AT gt_csv INTO lv_line.
+
+    IF lv_line IS INITIAL.
+      CONTINUE.
+    ENDIF.
+
+    "Check only the first non-empty row
+    IF lv_header_checked = abap_false.
+
+      lv_header_checked = abap_true.
+
+      lv_check = lv_line.
+
+      TRANSLATE lv_check TO UPPER CASE.
+
+      REPLACE ALL OCCURRENCES OF ',' IN lv_check WITH ''.
+
+      REPLACE ALL OCCURRENCES OF
+        cl_abap_char_utilities=>horizontal_tab
+        IN lv_check WITH ''.
+
+      CONDENSE lv_check NO-GAPS.
+
+      "Skip valid header
+      IF lv_check CS
+  'MATNRMBRSHMTARTMAKTXMEINSMATKLZZSYSTEMZZMTYPE'.
+
+        CONTINUE.
+
+      ENDIF.
+
+      "Reject an incorrectly written header
+      IF lv_check CS 'MATNR'.
+        MESSAGE 'Incorrect CSV header. Check column names.' TYPE 'E'.
+      ENDIF.
+
+    ENDIF.
+
+    CLEAR ls_material.
+
+    SPLIT lv_line AT lv_separator
+      INTO ls_material-matnr
+           ls_material-mbrsh
+           ls_material-mtart
+           ls_material-maktx
+           ls_material-meins
+           ls_material-matkl
+           ls_material-zzsystem
+           ls_material-zzmtype.
+
+    CONDENSE: ls_material-matnr,
+              ls_material-mbrsh,
+              ls_material-mtart,
+              ls_material-maktx,
+              ls_material-meins,
+              ls_material-matkl,
+              ls_material-zzsystem,
+              ls_material-zzmtype.
+
+    IF ls_material-matnr IS INITIAL.
+      MESSAGE 'Material number missing in uploaded file' TYPE 'E'.
+    ENDIF.
+
+    APPEND ls_material TO gt_material.
+
+  ENDLOOP.
+
+*---------------------------------------------------------------------*
+* Check material records
+*---------------------------------------------------------------------*
+
+  IF gt_material IS INITIAL.
+    MESSAGE 'No material records found' TYPE 'E'.
+  ENDIF.
+
+*---------------------------------------------------------------------*
+* Prepare staging records
+*---------------------------------------------------------------------*
+
+  LOOP AT gt_material INTO ls_material.
+
+    lv_count = lv_count + 1.
+
+    IF lv_count > 9999.
+      MESSAGE 'Maximum 9999 records allowed' TYPE 'E'.
+    ENDIF.
+
+    CLEAR ls_staging.
+
+    ls_staging-batch_id = gv_batch_id.
+    ls_staging-row_no   = lv_count.
+
+    ls_staging-matnr    = ls_material-matnr.
+    ls_staging-mbrsh    = ls_material-mbrsh.
+    ls_staging-mtart    = ls_material-mtart.
+    ls_staging-maktx    = ls_material-maktx.
+    ls_staging-meins    = ls_material-meins.
+    ls_staging-matkl    = ls_material-matkl.
+    ls_staging-zzsystem = ls_material-zzsystem.
+    ls_staging-zzmtype  = ls_material-zzmtype.
+
+    ls_staging-status   = 'N'.
+    ls_staging-attempts = 0.
+    ls_staging-erdat    = sy-datum.
+    ls_staging-ernam    = sy-uname.
+
+    APPEND ls_staging TO gt_staging.
+
+  ENDLOOP.
+
+*---------------------------------------------------------------------*
+* Prepare batch header
+*---------------------------------------------------------------------*
+
+  CLEAR ls_header.
+
+  ls_header-batch_id      = gv_batch_id.
+  ls_header-file_name     = p_file.
+  ls_header-total_records = lv_count.
+  ls_header-success_count = 0.
+  ls_header-error_count   = 0.
+  ls_header-created_by    = sy-uname.
+  ls_header-created_on    = sy-datum.
+  ls_header-created_at    = sy-uzeit.
+  ls_header-status        = 'N'.
+
+*---------------------------------------------------------------------*
+* Save header and staging data
+*---------------------------------------------------------------------*
+
+  INSERT zmm_mig_header FROM ls_header.
+
+  IF sy-subrc <> 0.
+    ROLLBACK WORK.
+    MESSAGE 'Batch header insertion failed' TYPE 'E'.
+  ENDIF.
+
+  INSERT zmm_mig_stg FROM TABLE gt_staging.
+
+  IF sy-subrc <> 0.
+    ROLLBACK WORK.
+    MESSAGE 'Staging insertion failed' TYPE 'E'.
+  ENDIF.
+
+  COMMIT WORK AND WAIT.
+
+  gv_total = lv_count.
+
+*---------------------------------------------------------------------*
+* Upload summary
+*---------------------------------------------------------------------*
+
+  WRITE: / 'SMART MATERIAL MIGRATION FRAMEWORK'.
+  ULINE.
+
+  WRITE: / 'Batch ID      :', gv_batch_id.
+  WRITE: / 'File Name     :', p_file.
+  WRITE: / 'Total Records :', gv_total.
+  WRITE: / 'Created By    :', sy-uname.
+  WRITE: / 'Created On    :', sy-datum.
+
+  ULINE.
+
+  WRITE: / 'CSV upload completed successfully.'.
+  WRITE: / 'Records saved in staging table.'.
+
+ENDFORM.
+
+*---------------------------------------------------------------------*
+* 12. PROCESS MATERIAL BATCH
+*---------------------------------------------------------------------*
+
+FORM process_material_batch.
+
+  DATA: lv_matnr TYPE matnr.
+
+  CLEAR: gt_staging, gt_result,
+         gv_success, gv_error.
+
+  gv_test_run = p_test.
+
+*---------------------------------------------------------------------*
+* Read pending and failed records
+*---------------------------------------------------------------------*
+
+  SELECT *
+    FROM zmm_mig_stg
+    INTO TABLE gt_staging
+    WHERE batch_id = p_batch
+      AND status <> 'S'.
+
+  IF gt_staging IS INITIAL.
+    MESSAGE 'No pending or failed records found in batch'
+      TYPE 'S' DISPLAY LIKE 'E'.
+    RETURN.
+  ENDIF.
+
+  SORT gt_staging BY row_no.
+
+*---------------------------------------------------------------------*
+* Process each material
+*---------------------------------------------------------------------*
+
+  LOOP AT gt_staging INTO gs_staging.
+
+    CLEAR: gt_return, gt_desc,
+           gt_extension, gt_extensionx,
+           gs_head_data, gs_client_data,
+           gs_client_datax, gs_te_mara,
+           gs_te_marax, gs_desc,
+           gs_extension, gs_extensionx,
+           gs_return, gv_failed, gv_message,
+           gv_log_seq, lv_matnr.
+
+    gv_attempts = gs_staging-attempts + 1.
+
+*---------------------------------------------------------------------*
+* Convert material number to SAP internal format
+*---------------------------------------------------------------------*
+
+    CALL FUNCTION 'CONVERSION_EXIT_MATN1_INPUT'
+      EXPORTING
+        input        = gs_staging-matnr
+      IMPORTING
+        output       = lv_matnr
+      EXCEPTIONS
+        length_error = 1
+        OTHERS       = 2.
+
+*---------------------------------------------------------------------*
+* Execute BAPI only if material number conversion succeeds
+*---------------------------------------------------------------------*
+
+    IF sy-subrc = 0.
+
+*---------------------------------------------------------------------*
+* Prepare BAPI header
+*---------------------------------------------------------------------*
+
+      gs_head_data-material   = lv_matnr.
+      gs_head_data-ind_sector = gs_staging-mbrsh.
+      gs_head_data-matl_type  = gs_staging-mtart.
+      gs_head_data-basic_view = 'X'.
+
+*---------------------------------------------------------------------*
+* Prepare client data
+*---------------------------------------------------------------------*
+
+      gs_client_data-base_uom   = gs_staging-meins.
+      gs_client_data-matl_group = gs_staging-matkl.
+
+      gs_client_datax-base_uom   = 'X'.
+      gs_client_datax-matl_group = 'X'.
+
+*---------------------------------------------------------------------*
+* Prepare material description
+*---------------------------------------------------------------------*
+
+      gs_desc-langu     = sy-langu.
+      gs_desc-matl_desc = gs_staging-maktx.
+
+      APPEND gs_desc TO gt_desc.
+
+*---------------------------------------------------------------------*
+* Prepare custom fields
+*---------------------------------------------------------------------*
+
+      gs_te_mara-material = lv_matnr.
+      gs_te_mara-zzsystem = gs_staging-zzsystem.
+      gs_te_mara-zzmtype  = gs_staging-zzmtype.
+
+      gs_extension-structure = 'BAPI_TE_MARA'.
+
+      MOVE gs_te_mara TO gs_extension-valuepart1.
+
+      APPEND gs_extension TO gt_extension.
+
+*---------------------------------------------------------------------*
+* Prepare custom field update indicators
+*---------------------------------------------------------------------*
+
+      gs_te_marax-material = lv_matnr.
+      gs_te_marax-zzsystem = 'X'.
+      gs_te_marax-zzmtype  = 'X'.
+
+      gs_extensionx-structure = 'BAPI_TE_MARAX'.
+
+      MOVE gs_te_marax TO gs_extensionx-valuepart1.
+
+      APPEND gs_extensionx TO gt_extensionx.
+
+*---------------------------------------------------------------------*
+* Execute BAPI
+*---------------------------------------------------------------------*
+
+      CALL FUNCTION 'BAPI_MATERIAL_SAVEDATA'
+        EXPORTING
+          headdata            = gs_head_data
+          clientdata          = gs_client_data
+          clientdatax         = gs_client_datax
+        IMPORTING
+          return              = gs_return
+        TABLES
+          materialdescription = gt_desc
+          returnmessages      = gt_return
+          extensionin         = gt_extension
+          extensioninx        = gt_extensionx.
+
+    ELSE.
+
+*---------------------------------------------------------------------*
+* Material number conversion error
+*---------------------------------------------------------------------*
+
+      gv_failed = abap_true.
+
+      CLEAR gs_return.
+
+      gs_return-type = 'E'.
+      gs_return-message = 'Invalid material number format'.
+
+    ENDIF.
+
+*---------------------------------------------------------------------*
+* Include primary BAPI return
+*---------------------------------------------------------------------*
+
+    IF gs_return-type IS NOT INITIAL.
+      APPEND gs_return TO gt_return.
+    ENDIF.
+
+*---------------------------------------------------------------------*
+* Check all BAPI messages
+*---------------------------------------------------------------------*
+
+    LOOP AT gt_return INTO gs_return.
+
+      IF gs_return-type = 'E'
+         OR gs_return-type = 'A'
+         OR gs_return-type = 'X'.
+
+        gv_failed = abap_true.
+
+      ENDIF.
+
+    ENDLOOP.
+
+*---------------------------------------------------------------------*
+* Determine processing status
+*---------------------------------------------------------------------*
+
+    IF gv_failed = abap_true.
+
+      gv_status = 'E'.
+
+    ELSEIF gv_test_run = abap_true.
+
+      gv_status = 'T'.
+
+    ELSE.
+
+      gv_status = 'S'.
+
+    ENDIF.
+
+*---------------------------------------------------------------------*
+* Commit or rollback BAPI
+*---------------------------------------------------------------------*
+
+    IF gv_test_run = abap_true OR gv_failed = abap_true.
+
+      CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.
+
+    ELSE.
+
+      CALL FUNCTION 'BAPI_TRANSACTION_COMMIT'
+        EXPORTING
+          wait = 'X'.
+
+    ENDIF.
+
+*---------------------------------------------------------------------*
+* Prepare processing result
+*---------------------------------------------------------------------*
+
+    CLEAR gs_result.
+
+    gs_result-batch_id  = p_batch.
+    gs_result-row_no    = gs_staging-row_no.
+    gs_result-matnr     = gs_staging-matnr.
+    gs_result-sap_matnr = lv_matnr.
+    gs_result-status    = gv_status.
+
+    IF gv_status = 'S' OR gv_status = 'T'.
+      gs_result-quality_score = 100.
+    ELSE.
+      gs_result-quality_score = 0.
+    ENDIF.
+
+*---------------------------------------------------------------------*
+* Save BAPI messages into log table
+*---------------------------------------------------------------------*
+
+    LOOP AT gt_return INTO gs_return.
+
+      gv_log_seq = gv_log_seq + 1.
+
+      CLEAR gs_log.
+
+      gs_log-mandt      = sy-mandt.
+      gs_log-batch_id   = p_batch.
+      gs_log-row_no     = gs_staging-row_no.
+      gs_log-log_seq    = gv_log_seq.
+      gs_log-msg_type   = gs_return-type.
+      gs_log-msg_id     = gs_return-id.
+      gs_log-msg_no     = gs_return-number.
+      gs_log-message    = gs_return-message.
+      gs_log-log_date   = sy-datum.
+      gs_log-log_time   = sy-uzeit.
+      gs_log-log_user   = sy-uname.
+      gs_log-attempt_no = gv_attempts.
+
+      IF gs_log-message IS INITIAL.
+        gs_log-message = 'BAPI processing completed'.
+      ENDIF.
+
+      APPEND gs_log TO gt_log.
+
+      IF gv_message IS INITIAL.
+        gv_message = gs_log-message.
+      ENDIF.
+
+    ENDLOOP.
+
+*---------------------------------------------------------------------*
+* Default log when BAPI returns no messages
+*---------------------------------------------------------------------*
+
+    IF gt_log IS INITIAL.
+
+      CLEAR gs_log.
+
+      gs_log-mandt      = sy-mandt.
+      gs_log-batch_id   = p_batch.
+      gs_log-row_no     = gs_staging-row_no.
+      gs_log-log_seq    = '0001'.
+      gs_log-msg_type   = 'S'.
+      gs_log-message    = 'BAPI processing completed successfully'.
+      gs_log-log_date   = sy-datum.
+      gs_log-log_time   = sy-uzeit.
+      gs_log-log_user   = sy-uname.
+      gs_log-attempt_no = gv_attempts.
+
+      APPEND gs_log TO gt_log.
+
+      gv_message = gs_log-message.
+
+    ENDIF.
+
+    gs_result-message = gv_message.
+
+    APPEND gs_result TO gt_result.
+
+*---------------------------------------------------------------------*
+* Update staging record
+*---------------------------------------------------------------------*
+
+    gs_staging-attempts = gv_attempts.
+    gs_staging-status   = gv_status.
+
+    MODIFY zmm_mig_stg FROM gs_staging.
+
+    IF sy-subrc <> 0.
+      MESSAGE 'Staging status update failed' TYPE 'E'.
+    ENDIF.
+
+*---------------------------------------------------------------------*
+* Update processing logs
+*---------------------------------------------------------------------*
+
+    MODIFY zmm_mig_log FROM TABLE gt_log.
+
+    IF gv_failed = abap_true.
+      gv_error = gv_error + 1.
+    ELSE.
+      gv_success = gv_success + 1.
+    ENDIF.
+
+    COMMIT WORK AND WAIT.
+
+    CLEAR gt_log.
+
+  ENDLOOP.
+
+*---------------------------------------------------------------------*
+* Update batch header
+*---------------------------------------------------------------------*
+
+  IF gv_error > 0.
+
+    gv_status = 'E'.
+
+  ELSEIF gv_test_run = abap_true.
+
+    gv_status = 'T'.
+
+  ELSE.
+
+    gv_status = 'S'.
+
+  ENDIF.
+
+  UPDATE zmm_mig_header
+     SET success_count = gv_success
+         error_count   = gv_error
+         status        = gv_status
+   WHERE batch_id = p_batch.
+
+  COMMIT WORK AND WAIT.
+
+*---------------------------------------------------------------------*
+* Processing summary
+*---------------------------------------------------------------------*
+
+  SKIP 2.
+
+  WRITE: / 'SMART MATERIAL MIGRATION PROCESSING'.
+  ULINE.
+
+  WRITE: / 'Batch ID          :', p_batch.
+  WRITE: / 'Processing Mode   :'.
+
+  IF gv_test_run = abap_true.
+    WRITE: 'TEST RUN'.
+  ELSE.
+    WRITE: 'ACTUAL RUN'.
+  ENDIF.
+
+  WRITE: / 'Successful Records:', gv_success.
+  WRITE: / 'Failed Records    :', gv_error.
+
+  ULINE.
+
+  IF gv_test_run = abap_true.
+    WRITE: / 'Test completed. No material changes were committed.'.
+  ELSE.
+    WRITE: / 'Material migration processing completed.'.
+  ENDIF.
+
+  WRITE: / 'Use ALV reporting to view record-level results.'.
+
+ENDFORM.
+
+*---------------------------------------------------------------------*
+* 13. FINAL ALV REPORT
+*---------------------------------------------------------------------*
+
+FORM display_material_report.
+
+  DATA: lt_staging TYPE STANDARD TABLE OF zmm_mig_stg,
+        lt_log     TYPE STANDARD TABLE OF zmm_mig_log.
+
+  DATA: ls_staging TYPE zmm_mig_stg,
+        ls_log     TYPE zmm_mig_log,
+        ls_result  TYPE zmm_s_mig_result.
+
+  CLEAR: gt_result, gt_fieldcat, gs_layout.
+
+*---------------------------------------------------------------------*
+* Read batch staging records
+*---------------------------------------------------------------------*
+
+  SELECT *
+    FROM zmm_mig_stg
+    INTO TABLE lt_staging
+    WHERE batch_id = p_batch.
+
+  IF lt_staging IS INITIAL.
+    MESSAGE 'No records found for this batch'
+      TYPE 'S' DISPLAY LIKE 'E'.
+    RETURN.
+  ENDIF.
+
+*---------------------------------------------------------------------*
+* Read processing logs
+*---------------------------------------------------------------------*
+
+  SELECT *
+    FROM zmm_mig_log
+    INTO TABLE lt_log
+    WHERE batch_id = p_batch.
+
+  SORT lt_log BY row_no ASCENDING
+                 attempt_no DESCENDING
+                 log_seq DESCENDING.
+
+*---------------------------------------------------------------------*
+* Prepare ALV output
+*---------------------------------------------------------------------*
+
+  LOOP AT lt_staging INTO ls_staging.
+
+    CLEAR ls_result.
+
+    ls_result-batch_id  = ls_staging-batch_id.
+    ls_result-row_no    = ls_staging-row_no.
+    ls_result-matnr     = ls_staging-matnr.
+    ls_result-sap_matnr = ls_staging-matnr.
+    ls_result-status    = ls_staging-status.
+
+    IF ls_staging-status = 'S'
+       OR ls_staging-status = 'T'.
+
+      ls_result-quality_score = 100.
+
+    ELSE.
+
+      ls_result-quality_score = 0.
+
+    ENDIF.
+
+*---------------------------------------------------------------------*
+* Find latest processing message
+*---------------------------------------------------------------------*
+
+    CLEAR ls_log.
+
+    LOOP AT lt_log INTO ls_log
+      WHERE row_no = ls_staging-row_no.
+      EXIT.
+    ENDLOOP.
+
+    IF sy-subrc = 0.
+
+      ls_result-message = ls_log-message.
+
+    ELSE.
+
+      ls_result-message = 'Not processed yet'.
+
+    ENDIF.
+
+    APPEND ls_result TO gt_result.
+
+  ENDLOOP.
+
+*---------------------------------------------------------------------*
+* Generate field catalog
+*---------------------------------------------------------------------*
+  CLEAR gt_fieldcat.
+
+  CALL FUNCTION 'REUSE_ALV_FIELDCATALOG_MERGE'
+    EXPORTING
+      i_structure_name       = 'ZMM_S_MIG_RESULT'
+    CHANGING
+      ct_fieldcat            = gt_fieldcat
+    EXCEPTIONS
+      inconsistent_interface = 1
+      program_error          = 2
+      OTHERS                 = 3.
+
+  IF sy-subrc <> 0.
+    MESSAGE 'Error generating field catalog' TYPE 'E'.
+  ENDIF.
+
+ *---------------------------------------------------------------------*
+* ALV layout
+*---------------------------------------------------------------------*
+
+  gs_layout-zebra = 'X'.
+  gs_layout-colwidth_optimize = 'X'.
+
+*---------------------------------------------------------------------*
+* Display ALV
+*---------------------------------------------------------------------*
+
+  CALL FUNCTION 'REUSE_ALV_GRID_DISPLAY'
+    EXPORTING
+      i_callback_program = sy-repid
+      is_layout          = gs_layout
+      it_fieldcat        = gt_fieldcat
+      i_save             = 'A'
+    TABLES
+      t_outtab           = gt_result
+    EXCEPTIONS
+      program_error      = 1
+      OTHERS             = 2.
+
+  IF sy-subrc <> 0.
+    MESSAGE 'ALV display failed' TYPE 'E'.
+  ENDIF.
+
+ENDFORM.
