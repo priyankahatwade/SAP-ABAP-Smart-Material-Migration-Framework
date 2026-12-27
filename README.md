@@ -281,7 +281,18 @@ This makes troubleshooting easier.
 
 The framework accepts material information through a CSV or TXT file.
 
-The expected columns are:
+### Sample Input (Tab-Separated)
+
+The framework accepts tab-delimited TXT files. Each column is separated by a TAB character.
+
+```text
+MATNR	MBRSH	MTART	MAKTX	MEINS	MATKL	ZZSYSTEM	ZZMTYPE
+10000004	M	FERT	Finished Product	EA	1	SYS	A
+10000005	M	ROH	Raw Material	KG	2	SYS	B
+10000006	M	HALB	Semi Finished	EA	3	ERP	A
+```
+
+**Column descriptions:**
 
 | Column | Description |
 |---|---|
@@ -294,20 +305,17 @@ The expected columns are:
 | ZZSYSTEM | Legacy System |
 | ZZMTYPE | Material Category |
 
-### Sample Input
+**File format:** `.txt` (TAB-delimited)
 
-```csv
-MATNR,MBRSH,MTART,MAKTX,MEINS,MATKL,ZZSYSTEM,ZZMTYPE
-10000004,M,FERT,Finished Product,EA,1,SYS,A
-10000005,M,ROH,Raw Material,KG,2,SYS,B
-10000006,M,HALB,Semi Finished,EA,3,ERP,A
-```
-
-The values above are illustrative. Actual values must be valid for the target SAP system and its configuration.
+**Header handling:**
+- The file can contain the column names as its first row.
+- The file can also contain only material records without a header.
+- If a valid header is present, it is skipped during processing.
+- The header row is never inserted into the staging table.
+- Data rows must follow the same tab-separated format.
 
 ### File Handling Features
 
-- Supports comma-separated data.
 - Supports tab-separated data.
 - Can process files with or without a column-header row.
 - Recognizes a valid header and skips it during data processing.
